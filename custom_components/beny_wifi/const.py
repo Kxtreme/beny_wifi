@@ -598,18 +598,36 @@ def get_config_parameter(config_entry, section, key, fallback=""):
     return data.get(key, fallback)
 
 def get_entity_state_by_key(hass, config_entry, key, domain):
-    """Retrieve the state object of an entity based on its unique_id key."""
-    
-    serial = get_config_parameter(config_entry, SECTION_DEVICE, SERIAL, None)
-    if not serial:
-        return None
+    """Retrieve the state object of an entity based on its unique_id key.
 
-    target_unique_id = f"{serial}_{key}"
+    Tries the exact unique_id ``<serial>_<key>`` first. If the serial is missing
+    from the config entry (e.g. after an older reconfigure flow wiped it) or the
+    exact lookup fails, falls back to scanning the entity registry for an entity
+    that belongs to this config entry and whose unique_id ends with ``_<key>``.
+    """
+
     ent_reg = er.async_get(hass)
-    entity_id = ent_reg.async_get_entity_id(domain, DOMAIN, target_unique_id)
-    
+
+    serial = get_config_parameter(config_entry, SECTION_DEVICE, SERIAL, None)
+    entity_id = None
+    if serial:
+        target_unique_id = f"{serial}_{key}"
+        entity_id = ent_reg.async_get_entity_id(domain, DOMAIN, target_unique_id)
+
+    if not entity_id:
+        # Fallback for entries whose serial was lost: match by config entry and
+        # unique_id suffix so we never pick another charger's entity.
+        for registry_entry in er.async_entries_for_config_entry(ent_reg, config_entry.entry_id):
+            if (
+                registry_entry.domain == domain
+                and registry_entry.unique_id
+                and registry_entry.unique_id.endswith(f"_{key}")
+            ):
+                entity_id = registry_entry.entity_id
+                break
+
     if not entity_id:
         return None
 
-    # 4. Return the full State object
+    # Return the full State object
     return hass.states.get(entity_id)

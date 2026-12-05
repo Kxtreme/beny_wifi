@@ -3,6 +3,7 @@ import logging
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers import entity_registry as er
 from .const import (
     CONF_ANTI_OVERLOAD,
     CONF_ANTI_OVERLOAD_VALUE,
@@ -34,33 +35,94 @@ from .services import async_setup_services
 
 _LOGGER = logging.getLogger(__name__)
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Beny Wifi from a config entry."""
-    _LOGGER.info("Setting up Beny WiFi integration")
-    
-    # FIX for bug fix 2.0.0+: ensure unique_id is always a string
-    # Previous versions stored serial_number as int (from charger handshake),
-    # which caused HA device registry errors. This ensures backward compatibility.
+def _recover_serial_from_entity_registry(hass: HomeAssistant, entry: ConfigEntry) -> str | None:
+    """Recover a lost serial from this entry's entity unique_ids.
+
+    Entities are registered as ``<serial>_<key>``. If the serial was erased
+    from the config entry (older reconfigure flow bug), the prefix can be
+    recovered from a known entity key.
+    """
+    ent_reg = er.async_get(hass)
+    known_keys = (
+        "charger_state",
+        "max_current_control",
+        "send_max_current",
+        "start_charging",
+        "stop_charging",
+    )
+    for registry_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        for key in known_keys:
+            suffix = f"_{key}"
+            if registry_entry.unique_id and registry_entry.unique_id.endswith(suffix):
+                serial = registry_entry.unique_id[: -len(suffix)]
+                if serial:
+                    return serial
+    return None
+
+
+def _ensure_valid_serial(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Ensure the entry has a string serial and a matching unique_id.
+
+    Fixes two historical bugs:
+    - serial stored as int (the device registry requires a string)
+    - serial erased by the old reconfigure flow (shallow data merge)
+    """
     serial = get_config_parameter(entry, SECTION_DEVICE, SERIAL) or get_config_parameter(
         entry, SECTION_DEVICE, CONF_SERIAL
     )
-    if serial is not None:
-        # Ensure serial is a string (fixes "Device registry field serial_number must be a string" error)
-        serial_str = str(serial)
-        
-        # If the unique_id is set but is an integer (old bug), fix it
-        current_unique_id = entry.unique_id
-        if current_unique_id is not None and isinstance(current_unique_id, int):
-            _LOGGER.warning(
-                f"Fixing existing broken unique_id: {current_unique_id} (type: int). "
-                f"Setting to string '{serial_str}'."
-            )
-            hass.config_entries.async_update_entry(entry, unique_id=serial_str)
-        elif current_unique_id is None or str(current_unique_id) != serial_str:
-            hass.config_entries.async_update_entry(entry, unique_id=serial_str)
-    else:
-        _LOGGER.warning("No serial found in config entry - using default unique_id")
-    
+
+    if not serial:
+        # Older broken entries may still have the serial as unique_id.
+        if entry.unique_id:
+            serial = entry.unique_id
+        else:
+            serial = _recover_serial_from_entity_registry(hass, entry)
+            if serial:
+                _LOGGER.warning(
+                    "Recovered missing serial '%s' from the entity registry for config entry %s",
+                    serial,
+                    entry.entry_id,
+                )
+
+    if not serial:
+        _LOGGER.warning(
+            "No serial found in config entry %s; leaving unique_id unchanged. "
+            "Entity lookups will use the registry fallback.",
+            entry.entry_id,
+        )
+        return
+
+    serial_str = str(serial)
+
+    updates = {}
+    if entry.unique_id != serial_str:
+        updates["unique_id"] = serial_str
+
+    section_device = entry.data.get(SECTION_DEVICE)
+    existing_serial = section_device.get(SERIAL) if isinstance(section_device, dict) else None
+    # Repair the config entry when the serial is missing or stored as a non-string
+    if existing_serial != serial_str:
+        new_data = {**entry.data}
+        new_section = dict(section_device) if isinstance(section_device, dict) else {}
+        new_section[SERIAL] = serial_str
+        new_data[SECTION_DEVICE] = new_section
+        updates["data"] = new_data
+
+    if updates:
+        _LOGGER.warning(
+            "Repairing beny_wifi config entry %s: updating %s",
+            entry.entry_id,
+            sorted(updates),
+        )
+        hass.config_entries.async_update_entry(entry, **updates)
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up Beny Wifi from a config entry."""
+    _LOGGER.info("Setting up Beny WiFi integration")
+
+    _ensure_valid_serial(hass, entry)
+
     ip_address = get_config_parameter(entry, SECTION_CONNECTION, IP_ADDRESS)
     port = get_config_parameter(entry, SECTION_CONNECTION, PORT)
     # Use DEFAULT_SCAN_INTERVAL if not configured

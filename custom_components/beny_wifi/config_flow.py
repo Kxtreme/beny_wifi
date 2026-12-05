@@ -186,6 +186,14 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             user_input[SECTION_DEVICE][CONF_PIN] = convert_pin_to_hex(user_input[SECTION_DEVICE][CONF_PIN])
 
             if "base" not in self._errors or self._errors["base"] is None:
+                # HA merges data_updates shallowly: without preserving the existing
+                # SECTION_DEVICE fields, saving this form (which only asks for the PIN)
+                # would erase serial/model/charger_type from the config entry.
+                user_input[SECTION_DEVICE] = {
+                    **existing_data.get(SECTION_DEVICE, {}),
+                    **user_input.get(SECTION_DEVICE, {}),
+                }
+
                 # Re-evaluate DLB: only allowed if model supports it AND user ticked the box
                 model = get_config_parameter(existing_data, SECTION_DEVICE, MODEL, "")
                 if model not in DLB_CHARGERS:
