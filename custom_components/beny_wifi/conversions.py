@@ -100,17 +100,32 @@ def convert_weekdays_to_hex(weekdays: list[bool]):
     bin_val = ''.join(['1' if day else '0' for day in weekdays])
     return f"{int(bin_val, 2):02x}"
 
-def convert_serial_to_hex(serial_number: int) -> str:
-    """Convert serial number to hex.
+def convert_serial_to_hex(serial_number) -> str:
+    """Convert serial number to hex string.
+
+    Accepts either an integer (decimal serial number) or a string:
+    - If string contains only hex digits, returns it lowercased
+    - If string contains decimal digits, converts to hex
+    - If integer, converts to 8-char lowercase hex
 
     Args:
-        serial_number (int): 9 digit serial number
+        serial_number: serial number as int, or string (hex or decimal)
 
     Returns:
-        str: serial number as hex
+        str: serial number as 8-character lowercase hex string
 
     """
+    # If already a hex string, just lowercase it
+    if isinstance(serial_number, str):
+        try:
+            # Try parsing as hex first
+            int(serial_number, 16)
+            return serial_number.lower()
+        except ValueError:
+            # Not valid hex, treat as decimal
+            return f"{int(serial_number):08X}".lower()
 
+    # It's an integer, convert to 8-char lowercase hex
     return f"{int(serial_number):08X}".lower()
 
 def convert_pin_to_hex(pin: int) -> str:

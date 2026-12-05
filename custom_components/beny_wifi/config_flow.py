@@ -86,16 +86,16 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if dev_data is not None:
                     
                     # changed to native way to handle unique instance and abort
-                    serial = dev_data["serial_number"]
+                    serial = str(dev_data["serial_number"])  # Ensure string for HA compatibility
                     await self.async_set_unique_id(serial)
                     self._abort_if_unique_id_configured(
-                        description_placeholders={"serial": str(serial)}
+                        description_placeholders={"serial": serial}
                     )
                     
                     user_input[SECTION_CONNECTION][IP_ADDRESS] = dev_data["ip_address"]
                     user_input[SECTION_CONNECTION][PORT] = dev_data["port"]
                     user_input[SECTION_DEVICE][MODEL] = dev_data.get("model", "Charger")
-                    user_input[SECTION_DEVICE][SERIAL] = dev_data["serial_number"]
+                    user_input[SECTION_DEVICE][SERIAL] = serial  # Ensure string for HA compatibility
 
                     if user_input[SECTION_DEVICE][MODEL] in SINGLE_PHASE_CHARGERS:
                         user_input[SECTION_DEVICE][CHARGER_TYPE] = '1P'
@@ -284,7 +284,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             _LOGGER.exception("Device denied request. Please reconfigure integration if your pin has changed")  # noqa: G004, TRY401
                             return None
 
-                        dev_data['serial_number'] = data.get('serial', '12345678')
+                        dev_data['serial_number'] = str(data.get('serial', '12345678'))  # Ensure string for HA compatibility
                         dev_data['ip_address'] = data.get('ip', None)
                         if not port:
                             dev_data['port'] = data.get('port', None)
@@ -371,7 +371,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     return None
 
                 return {
-                    "serial_number": data.get('serial', serial),
+                    "serial_number": str(data.get('serial', serial)),  # Ensure string for HA compatibility
                     "ip_address": ip,
                     "port": port,
                 }

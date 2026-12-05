@@ -38,18 +38,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Beny Wifi from a config entry."""
     _LOGGER.info("Setting up Beny WiFi integration")
     
-    # Workaround to set existing unique id as the serial
-    serial = get_config_parameter(entry, SECTION_DEVICE, SERIAL) or get_config_parameter(entry, SECTION_DEVICE, CONF_SERIAL)
-    if serial:
+    # FIX for bug fix 2.0.0+: ensure unique_id is always a string
+    # Previous versions stored serial_number as int (from charger handshake),
+    # which caused HA device registry errors. This ensures backward compatibility.
+    serial = get_config_parameter(entry, SECTION_DEVICE, SERIAL) or get_config_parameter(
+        entry, SECTION_DEVICE, CONF_SERIAL
+    )
+    if serial is not None:
+        # Ensure serial is a string (fixes "Device registry field serial_number must be a string" error)
         serial_str = str(serial)
-        # If unique_id is missing or doesn't match the serial string
-        if entry.unique_id != serial_str:
+        
+        # If the unique_id is set but is an integer (old bug), fix it
+        current_unique_id = entry.unique_id
+        if current_unique_id is not None and isinstance(current_unique_id, int):
+            _LOGGER.warning(
+                f"Fixing existing broken unique_id: {current_unique_id} (type: int). "
+                f"Setting to string '{serial_str}'."
+            )
             hass.config_entries.async_update_entry(entry, unique_id=serial_str)
+        elif current_unique_id is None or str(current_unique_id) != serial_str:
+            hass.config_entries.async_update_entry(entry, unique_id=serial_str)
+    else:
+        _LOGGER.warning("No serial found in config entry - using default unique_id")
     
     ip_address = get_config_parameter(entry, SECTION_CONNECTION, IP_ADDRESS)
     port = get_config_parameter(entry, SECTION_CONNECTION, PORT)
     # Use DEFAULT_SCAN_INTERVAL if not configured
-    scan_interval = get_config_parameter(entry, SECTION_CONNECTION, SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+    scan_interval = get_config_parameter(
+        entry, SECTION_CONNECTION, SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
+    )
     _LOGGER.info(f"Using scan interval: {scan_interval} seconds for main coordinator")
 
     # Main coordinator — charger state, energy, faults, timers, DLB config
@@ -100,12 +117,26 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return unload_ok
 
 async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) -> bool:
-    """Migrate old entry."""
+    """Migrate old entry.
+
+    Also fixes bug where serial_number was stored as int instead of string,
+    which caused "Device registry field serial_number must be a string" errors.
+    """
     _LOGGER.debug("Migrating from version %s", config_entry.version)
 
     if config_entry.version == 1 or config_entry.version == 2:
         new_data = {**config_entry.data}
         
+        # FIX: Ensure serial_number is stored as string (fixes unique_id type error)
+        # The charger returns serial as integer from the handshake response,
+        # but Home Assistant requires it to be a string for the device registry.
+        if SERIAL in new_data and isinstance(new_data[SERIAL], int):
+            _LOGGER.warning(
+                f"Fixing existing entry: converting serial_number from int {new_data[SERIAL]} "
+                f"to string '{str(new_data[SERIAL])}' (previous bug in integration)"
+            )
+            new_data[SERIAL] = str(new_data[SERIAL])
+
         new_data[SECTION_CONNECTION] = {
             PORT: config_entry.data.get(PORT, DEFAULT_PORT),
             IP_ADDRESS: config_entry.data.get(IP_ADDRESS, ""),
