@@ -432,36 +432,51 @@ class BenyWifiUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def async_toggle_charging(self, device_name: str, command: str):
         """Start or stop charging service."""
 
-        # check if charger is unplugged
+        # Check the charger state when the entity is available, but do not
+        # silently drop the command if the state sensor is missing (e.g. while
+        # the config entry is being repaired or the charger is offline).
         state_sensor_value = get_entity_state_by_key(self.hass, self.config_entry, "charger_state", "sensor")
 
-        if state_sensor_value and state_sensor_value.state != CHARGER_STATE.UNPLUGGED.name.lower():
-            if command == "start":
-                pin_hex = get_config_parameter(self.config_entry, SECTION_DEVICE, CONF_PIN)
-                # Encode PIN as 3-byte big-endian hex (e.g., "123456" -> "01E240")
-                pin_hex_3byte = f"{int(pin_hex, 16):06x}".upper()
-                charge_type = get_hex(CHARGER_COMMAND.START.value).upper()  # 0x00
-                request = build_message(
-                    CLIENT_MESSAGE.SEND_CHARGER_COMMAND,
-                    {"pid": pin_hex_3byte, "cmd": charge_type}
-                ).encode('ascii')
-            elif command == "stop":
-                pin_hex = get_config_parameter(self.config_entry, SECTION_DEVICE, CONF_PIN)
-                # Encode PIN as 3-byte big-endian hex (e.g., "123456" -> "01E240")
-                pin_hex_3byte = f"{int(pin_hex, 16):06x}".upper()
-                charge_type = get_hex(CHARGER_COMMAND.STOP.value).upper()  # 0x01
-                request = build_message(
-                    CLIENT_MESSAGE.SEND_CHARGER_COMMAND,
-                    {"pid": pin_hex_3byte, "cmd": charge_type}
-                ).encode('ascii')
-            else:
-                _LOGGER.error(f"Unknown command: {command}")
-                return
+        if state_sensor_value is None:
+            _LOGGER.warning(
+                "%s: charger state entity not found; sending '%s' command anyway",
+                device_name,
+                command,
+            )
+        elif state_sensor_value.state == CHARGER_STATE.UNPLUGGED.name.lower():
+            _LOGGER.warning(
+                "%s: charger is unplugged; '%s' command not sent",
+                device_name,
+                command,
+            )
+            return
 
-            loop = asyncio.get_running_loop()
-            async with self._udp_lock:
-                await loop.run_in_executor(None, self._send_udp_request, request)
-            _LOGGER.info(f"{device_name}: {command} charging command sent")
+        if command == "start":
+            pin_hex = get_config_parameter(self.config_entry, SECTION_DEVICE, CONF_PIN)
+            # Encode PIN as 3-byte big-endian hex (e.g., "123456" -> "01E240")
+            pin_hex_3byte = f"{int(pin_hex, 16):06x}".upper()
+            charge_type = get_hex(CHARGER_COMMAND.START.value).upper()  # 0x00
+            request = build_message(
+                CLIENT_MESSAGE.SEND_CHARGER_COMMAND,
+                {"pid": pin_hex_3byte, "cmd": charge_type}
+            ).encode('ascii')
+        elif command == "stop":
+            pin_hex = get_config_parameter(self.config_entry, SECTION_DEVICE, CONF_PIN)
+            # Encode PIN as 3-byte big-endian hex (e.g., "123456" -> "01E240")
+            pin_hex_3byte = f"{int(pin_hex, 16):06x}".upper()
+            charge_type = get_hex(CHARGER_COMMAND.STOP.value).upper()  # 0x01
+            request = build_message(
+                CLIENT_MESSAGE.SEND_CHARGER_COMMAND,
+                {"pid": pin_hex_3byte, "cmd": charge_type}
+            ).encode('ascii')
+        else:
+            _LOGGER.error(f"Unknown command: {command}")
+            return
+
+        loop = asyncio.get_running_loop()
+        async with self._udp_lock:
+            await loop.run_in_executor(None, self._send_udp_request, request)
+        _LOGGER.info(f"{device_name}: {command} charging command sent")
 
     async def async_set_max_monthly_consumption(self, device_name: str, maximum_consumption: int):
         """Set maximum consumption."""

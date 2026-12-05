@@ -176,6 +176,32 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
 
+            # Keep an existing serial if the user leaves the field empty.
+            serial_input = str(user_input[SECTION_DEVICE].get(SERIAL, "")).strip()
+            if not serial_input:
+                serial_input = str(
+                    get_config_parameter(existing_data, SECTION_DEVICE, SERIAL, "") or ""
+                ).strip()
+
+            if not serial_input.isdigit():
+                self._errors["base"] = "serial_not_numeric"
+            elif len(serial_input) != 9:
+                self._errors["base"] = "serial_length_invalid"
+            else:
+                reconfigure_entry = self._get_reconfigure_entry()
+                if serial_input != reconfigure_entry.unique_id:
+                    entry_with_serial = self.hass.config_entries.async_entry_for_domain_unique_id(
+                        DOMAIN, serial_input
+                    )
+                    if (
+                        entry_with_serial is not None
+                        and entry_with_serial.entry_id != reconfigure_entry.entry_id
+                    ):
+                        return self.async_abort(
+                            reason="already_configured",
+                            description_placeholders={"serial": serial_input},
+                        )
+
             if not user_input[SECTION_DEVICE][CONF_PIN].isdigit():
                 self._errors["base"] = "pin_not_numeric"
 
@@ -192,6 +218,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 user_input[SECTION_DEVICE] = {
                     **existing_data.get(SECTION_DEVICE, {}),
                     **user_input.get(SECTION_DEVICE, {}),
+                    SERIAL: serial_input,
                 }
 
                 # Re-evaluate DLB: only allowed if model supports it AND user ticked the box
@@ -203,7 +230,11 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if not pin_is_valid:
                     self._errors["base"] = "wrong_pin"
                 else:
-                    return self.async_update_reload_and_abort(self._get_reconfigure_entry(), data_updates=user_input)
+                    return self.async_update_reload_and_abort(
+                        self._get_reconfigure_entry(),
+                        data_updates=user_input,
+                        unique_id=serial_input,
+                    )
 
         return self.async_show_form(
             step_id="reconfigure",
@@ -219,6 +250,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     ),
                     vol.Required(SECTION_DEVICE): section(
                         vol.Schema({
+                            vol.Required(SERIAL, default=self._get_previous_user_input(user_input, SECTION_DEVICE, SERIAL, "", existing_entry)): str,
                             vol.Required(CONF_PIN, default=self._get_previous_user_input(user_input, SECTION_DEVICE, CONF_NUMERIC_PIN, "", existing_entry)): str,
                         }), 
                         {"collapsed": False}
