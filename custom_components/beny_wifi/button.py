@@ -82,16 +82,35 @@ class BenyWifiSendMaxCurrentButton(BenyWifiBaseButton):
 
     async def async_press(self) -> None:
         """Handle the button press - send current max_current value to device."""
+        # Check if coordinator data is ready first
+        if not self.coordinator.data:
+            _LOGGER.error(
+                "Coordinator has no data. The integration may not be fully initialized yet. "
+                "Wait a moment and try again."
+            )
+            return
+        
         # Find entity from entity registry
         number_state = get_entity_state_by_key(self.hass, self._config_entry, "max_current_control", "number")
         
-        if number_state is None or number_state.state in ("unknown", "unavailable"):
-            _LOGGER.error("Number entity %s has no valid state", number_entity_id)
+        if number_state is None:
+            _LOGGER.error(
+                "Number entity not found in registry. Expected unique_id '%s_max_current_control' "
+                "in domain 'number'. Check that the number platform is loaded.",
+                self._serial
+            )
+            return
+        
+        if number_state.state in ("unknown", "unavailable"):
+            _LOGGER.error(
+                "Number entity '%s' is not available (state: %s). Cannot read max current value.",
+                number_state.entity_id, number_state.state
+            )
             return
         
         try:
             max_current = int(float(number_state.state))
-            
+
 
             min_val = int(float(number_state.attributes.get("min", 6)))
             max_val = int(float(number_state.attributes.get("max", 32)))
@@ -112,8 +131,8 @@ class BenyWifiSendMaxCurrentButton(BenyWifiBaseButton):
             
         except (ValueError, TypeError) as e:
             _LOGGER.error(
-                f"Error converting max current value from {number_entity_id}: "
-                f"state={number_state.state}, error: {e}"
+                f"Error converting max current value from {number_state.entity_id}: "
+                f"state={number_state.state}, attributes={number_state.attributes}, error: {e}"
             )
 
 class BenyWifiStartChargingButton(BenyWifiBaseButton):
