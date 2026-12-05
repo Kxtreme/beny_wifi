@@ -226,6 +226,14 @@ DLB_CHARGERS = [
     "BCP-A2-L"
 ]
 
+def get_charger_type(model):
+    """Return ``1P``/``3P`` for a known charger model."""
+    if model in SINGLE_PHASE_CHARGERS:
+        return "1P"
+    if model in THREE_PHASE_CHARGERS:
+        return "3P"
+    return ""
+
 class CHARGER_STATE(Enum):
     """Charger states."""
 
@@ -574,7 +582,15 @@ def get_device_id(hass, serial, model):
     # returns device reference from device registry 
     from homeassistant.helpers import device_registry as dr
     dev_reg = dr.async_get(hass)
-    device = dev_reg.async_get_device(identifiers={(DOMAIN, serial)})
+
+    # async_get_devices is preferred; async_get_device is only the fallback
+    # for older Home Assistant versions where the former does not exist yet.
+    if hasattr(dev_reg, "async_get_devices"):
+        devices = dev_reg.async_get_devices(identifiers={(DOMAIN, serial)})
+        device = devices[0] if devices else None
+    else:
+        device = dev_reg.async_get_device(identifiers={(DOMAIN, serial)})
+
     if device:
         return device.name_by_user or device.name or f"Beny {model}"
     else:

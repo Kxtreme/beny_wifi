@@ -27,6 +27,7 @@ from .const import (
     SERIAL,
     SECTION_DEVICE,
     SECTION_DLB,
+    get_charger_type,
     get_device_id,
     get_config_parameter
 )
@@ -41,6 +42,11 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
     serial = get_config_parameter(config_entry, SECTION_DEVICE, SERIAL)
     device_model = get_config_parameter(config_entry, SECTION_DEVICE, MODEL)
     device_type = get_config_parameter(config_entry, SECTION_DEVICE, CHARGER_TYPE)
+    if device_type not in ("1P", "3P"):
+        # Defensive fallback for entries whose charger_type was wiped by the
+        # old reconfigure flow. Without this the platform creates no sensors
+        # at all, so the state/power/voltage/temperature entities disappear.
+        device_type = get_charger_type(device_model)
     dlb = get_config_parameter(config_entry, SECTION_DLB, DLB)
 
     sensors = []
@@ -100,6 +106,17 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
             BenyWifiPowerSensor(live_coordinator, "ev_power", icon="mdi:car-electric", device_model=device_model, serial=serial),
             BenyWifiPowerSensor(live_coordinator, "house_power", icon="mdi:home-lightning-bolt", device_model=device_model, serial=serial),
         ])
+
+    if not sensors:
+        _LOGGER.error(
+            "No sensors created for config entry %s: charger_type=%r model=%r. "
+            "Expected charger_type '1P' or '3P'; reconfigure or re-add the "
+            "integration to restore the state, power, voltage, current and "
+            "temperature sensors.",
+            config_entry.entry_id,
+            device_type,
+            device_model,
+        )
 
     async_add_entities(sensors)
 

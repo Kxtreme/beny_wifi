@@ -7,6 +7,7 @@ from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from .const import (
+    CHARGER_TYPE,
     CONF_ANTI_OVERLOAD,
     CONF_ANTI_OVERLOAD_VALUE,
     DEFAULT_ANTI_OVERLOAD,
@@ -14,6 +15,7 @@ from .const import (
     DLB,
     DOMAIN, 
     IP_ADDRESS, 
+    MODEL,
     PLATFORMS, 
     PORT, 
     DEFAULT_PORT,
@@ -30,6 +32,7 @@ from .const import (
     SECTION_DEVICE,
     SECTION_CURRENT_LIMITS,
     SECTION_DLB,
+    get_charger_type,
     get_config_parameter
 )
 from .coordinator import BenyWifiUpdateCoordinator, BenyWifiLiveCoordinator
@@ -224,11 +227,116 @@ def _ensure_valid_serial(hass: HomeAssistant, entry: ConfigEntry) -> None:
     _migrate_entity_unique_ids(hass, entry, serial_str)
 
 
+def _find_device_for_metadata(hass: HomeAssistant, entry: ConfigEntry, serial: str):
+    """Find the device registry entry that holds this charger's model."""
+    dev_reg = dr.async_get(hass)
+    fallback = None
+
+    for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+        device_serial = str(device.serial_number or "").strip()
+        device_model = str(device.model or "").strip()
+
+        if serial and device_serial == serial:
+            return device
+        if fallback is None and get_charger_type(device_model):
+            fallback = device
+
+    if fallback is not None:
+        return fallback
+
+    if serial:
+        # The device may exist in the registry without being linked to this
+        # entry anymore after the old reconfigure bug.
+        if hasattr(dev_reg, "async_get_devices"):
+            devices = dev_reg.async_get_devices(identifiers={(DOMAIN, serial)})
+            return devices[0] if devices else None
+        return dev_reg.async_get_device(identifiers={(DOMAIN, serial)})
+    return None
+
+
+def _ensure_device_metadata(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Restore ``model``/``charger_type`` erased by the old reconfigure flow.
+
+    ``sensor.py`` only creates its entities when ``charger_type`` is ``1P`` or
+    ``3P``. When that key is missing, every state/power/voltage/temperature
+    sensor silently disappears while the other platforms keep working.
+    """
+    section_device = entry.data.get(SECTION_DEVICE)
+    if not isinstance(section_device, dict):
+        section_device = {}
+
+    model = str(section_device.get(MODEL) or "").strip()
+    charger_type = str(section_device.get(CHARGER_TYPE) or "").strip()
+
+    # "Charger" is the placeholder used when the initial handshake did not
+    # return a model; treat invalid charger_type values as missing.
+    if model == "Charger":
+        model = ""
+    if charger_type not in ("1P", "3P"):
+        charger_type = ""
+
+    if model and charger_type:
+        return
+
+    serial = str(
+        get_config_parameter(entry, SECTION_DEVICE, SERIAL) or ""
+    ).strip()
+
+    device = _find_device_for_metadata(hass, entry, serial)
+    if device is not None:
+        if not model and device.model:
+            model = str(device.model).strip()
+        if not charger_type and model:
+            charger_type = get_charger_type(model)
+
+    if not model:
+        # The entry title is the model chosen during the initial setup.
+        title = str(entry.title or "").strip()
+        if title.lower().startswith("beny "):
+            title = title[5:].strip()
+        if get_charger_type(title):
+            model = title
+    if not charger_type and model:
+        charger_type = get_charger_type(model)
+
+    if not model and not charger_type:
+        _LOGGER.warning(
+            "Could not recover model/charger_type for config entry %s. "
+            "Sensors will stay missing until the integration is removed and "
+            "added again.",
+            entry.entry_id,
+        )
+        return
+
+    new_section = dict(section_device)
+    changed = False
+    if model and new_section.get(MODEL) != model:
+        new_section[MODEL] = model
+        changed = True
+    if charger_type and new_section.get(CHARGER_TYPE) != charger_type:
+        new_section[CHARGER_TYPE] = charger_type
+        changed = True
+
+    if not changed:
+        return
+
+    new_data = {**entry.data}
+    new_data[SECTION_DEVICE] = new_section
+    hass.config_entries.async_update_entry(entry, data=new_data)
+    _LOGGER.warning(
+        "Repaired missing device metadata for config entry %s: model=%s charger_type=%s",
+        entry.entry_id,
+        model or "unknown",
+        charger_type or "unknown",
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Beny Wifi from a config entry."""
     _LOGGER.info("Setting up Beny WiFi integration")
 
     _ensure_valid_serial(hass, entry)
+    _ensure_device_metadata(hass, entry)
 
     ip_address = get_config_parameter(entry, SECTION_CONNECTION, IP_ADDRESS)
     port = get_config_parameter(entry, SECTION_CONNECTION, PORT)
