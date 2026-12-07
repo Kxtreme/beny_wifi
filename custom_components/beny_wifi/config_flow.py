@@ -10,7 +10,7 @@ from homeassistant import config_entries
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import async_get as async_get_device_registry
 
-from .communication import build_message, read_message
+from .communication import build_message, describe_message, read_message
 from .const import (
     CHARGER_TYPE,
     CLIENT_MESSAGE,
@@ -452,39 +452,95 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             return None
 
-        request = b""  # Initialize so it's always available in exception logging
+        request = ""
+        request_hex = ""
+        response_hex = ""
+        data = None
+        started = time.monotonic()
         for attempt in range(1, retries + 1):
-            response = b""
-            data = None
+            attempt_started = time.monotonic()
+            sock = None
             try:
                 request = build_message(
                     CLIENT_MESSAGE.REQUEST_DATA,
                     {"pin": pin, "request_type": get_hex(REQUEST_TYPE.MODEL.value)},
                     header_prefix=header_prefix
-                ).encode("ascii")
+                )
+                request_hex = describe_message(request)
+                payload = request.encode("ascii")
 
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.settimeout(timeout)
-                try:
-                    sock.sendto(request, (ip, port))
-                    response, _ = sock.recvfrom(1024)
-                    data = read_message(response.decode("ascii"))
-                    return data
-                finally:
-                    sock.close()
-
-            except Exception as ex:
-                _LOGGER.warning(  # noqa: G004
-                    f"Model request attempt {attempt}/{retries} failed for {ip}:{port} "
-                    f"(prefix={header_prefix}). Cause: {ex}. "
-                    f"Request hex: {request}. Response hex: {response}. Translated: {data}"
+                sock.sendto(payload, (ip, port))
+                local_port = sock.getsockname()[1]
+                response, addr = sock.recvfrom(1024)
+                response_hex = response.decode("ascii", "replace")
+                data = read_message(response_hex)
+                _LOGGER.debug(
+                    "Model request %s -> %s:%s (local port %s, prefix=%s): "
+                    "attempt %s/%s succeeded in %.2fs with %s bytes from %s",
+                    request_hex,
+                    ip,
+                    port,
+                    local_port,
+                    header_prefix,
+                    attempt,
+                    retries,
+                    time.monotonic() - attempt_started,
+                    len(response),
+                    addr,
+                )
+                return data
+            except socket.timeout:
+                elapsed = time.monotonic() - attempt_started
+                _LOGGER.warning(
+                    "Model request timeout for %s:%s (prefix=%s): attempt %s/%s "
+                    "waited %.2fs (limit %.1fs)%s. Request: %s",
+                    ip,
+                    port,
+                    header_prefix,
+                    attempt,
+                    retries,
+                    elapsed,
+                    timeout,
+                    "; retrying in 0.5s" if attempt < retries else "",
+                    request_hex,
                 )
                 if attempt < retries:
                     time.sleep(0.5)
+            except Exception as ex:
+                elapsed = time.monotonic() - attempt_started
+                _LOGGER.warning(
+                    "Model request attempt %s/%s failed for %s:%s (prefix=%s) "
+                    "after %.2fs: %s: %s. Request: %s. Response: %s. Parsed: %s",
+                    attempt,
+                    retries,
+                    ip,
+                    port,
+                    header_prefix,
+                    elapsed,
+                    type(ex).__name__,
+                    ex,
+                    request_hex,
+                    response_hex,
+                    data,
+                )
+                if attempt < retries:
+                    time.sleep(0.5)
+            finally:
+                if sock:
+                    sock.close()
 
         self._errors["base"] = "cannot_communicate"
-        _LOGGER.error(  # noqa: G004
-            f"All {retries} model request attempts failed for {ip}:{port} (prefix={header_prefix})"
+        _LOGGER.error(
+            "All %s model request attempts failed for %s:%s (prefix=%s) after %.1fs. "
+            "Request: %s",
+            retries,
+            ip,
+            port,
+            header_prefix,
+            time.monotonic() - started,
+            request_hex,
         )
         return None
         
@@ -502,47 +558,93 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         # Keep the hex strings as ``str``. They are encoded only for the socket,
         # so exception logs never show Python's ``b'...'`` bytes representation.
         request = ""
+        description = ""
         response = ""
+        started = time.monotonic()
         try:
             request = build_message(
                 CLIENT_MESSAGE.REQUEST_DATA,
                 {"pin": pin, "request_type": get_hex(REQUEST_TYPE.VALUES.value)}
             )
+            description = describe_message(request)
             payload = request.encode('ascii')
         except Exception as ex:
             self._errors["base"] = "cannot_connect"
             _LOGGER.exception(
                 f"Exception building PIN validation request for {ip}:{port}. "
-                f"Cause: {ex}. Request: {request}"  # noqa: G004, TRY401
+                f"Cause: {type(ex).__name__}: {ex}. Request: {description or request}"  # noqa: G004, TRY401
             )
             return None
 
         for attempt in range(1, retries + 1):
             sock = None
+            local_port = None
+            attempt_started = time.monotonic()
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.settimeout(timeout)
                 sock.sendto(payload, (ip, port))
-                response = sock.recvfrom(1024)[0].decode("ascii")
-                return "55aa100008" not in response
+                local_port = sock.getsockname()[1]
+                response, addr = sock.recvfrom(1024)
+                response = response.decode("ascii", "replace")
+                elapsed = time.monotonic() - attempt_started
+                valid = "55aa100008" not in response
+
+                if valid:
+                    _LOGGER.debug(
+                        "PIN validation %s -> %s:%s (local port %s): attempt %s/%s "
+                        "succeeded in %.2fs with %s bytes from %s",
+                        description,
+                        ip,
+                        port,
+                        local_port,
+                        attempt,
+                        retries,
+                        elapsed,
+                        len(response),
+                        addr,
+                    )
+                else:
+                    _LOGGER.warning(
+                        "PIN rejected by charger at %s:%s after %.2fs "
+                        "(local port %s, attempt %s/%s). Response: %s",
+                        ip,
+                        port,
+                        elapsed,
+                        local_port,
+                        attempt,
+                        retries,
+                        response,
+                    )
+                return valid
             except socket.timeout:
                 # The charger occasionally takes several seconds to answer
                 # (especially while it is already busy with a coordinator poll),
                 # so a single short timeout must not reject a valid PIN.
+                elapsed = time.monotonic() - attempt_started
                 _LOGGER.warning(
-                    "PIN validation timed out for %s:%s (attempt %s/%s).",
+                    "PIN validation timeout for %s:%s: attempt %s/%s waited %.2fs "
+                    "(limit %.1fs, local port %s)%s. Request: %s",
                     ip,
                     port,
                     attempt,
                     retries,
+                    elapsed,
+                    timeout,
+                    local_port,
+                    "; retrying in 0.5s" if attempt < retries else "",
+                    description,
                 )
                 if attempt < retries:
                     time.sleep(0.5)
             except Exception as ex:
                 self._errors["base"] = "cannot_communicate"
+                elapsed = time.monotonic() - attempt_started
                 _LOGGER.exception(
-                    f"Exception receiving data from {ip}:{port}. Cause: {ex}. "
-                    f"Request hex: {request}. Response hex: {response}"  # noqa: G004, TRY401
+                    f"Exception receiving data from {ip}:{port} on attempt "
+                    f"{attempt}/{retries} after {elapsed:.2f}s. "
+                    f"Cause: {type(ex).__name__}: {ex}. "
+                    f"Request: {description}. Response: {response}"  # noqa: G004, TRY401
                 )
                 return None
             finally:
@@ -551,10 +653,13 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         self._errors["base"] = "cannot_communicate"
         _LOGGER.error(
-            "PIN validation failed after %s attempts for %s:%s (request=%s).",
-            retries,
+            "PIN validation failed for %s:%s after %s attempts in %.1fs. "
+            "Request: %s. Check that the charger is powered, reachable at this "
+            "IP/port, and not busy with another client.",
             ip,
             port,
-            request,
+            retries,
+            time.monotonic() - started,
+            description,
         )
         return None

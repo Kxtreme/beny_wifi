@@ -32,6 +32,36 @@ _DLB_SENTINEL_THRESHOLD = 0xFF00
 _DLB_POWER_DIVISOR = 100
 
 
+def describe_message(data: str | bytes, *, mask_pin: bool = True) -> str:
+    """Return a one-line, log-safe description of a protocol message.
+
+    Message type and length identify what was sent. The PIN/pid field is
+    masked so diagnostics can be shared without leaking the charger PIN.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        try:
+            text = bytes(data).decode("ascii")
+        except UnicodeDecodeError:
+            return f"<{len(data)} bytes, non-ascii>"
+    else:
+        text = str(data)
+
+    if len(text) < 6:
+        return f"<{len(text)} hex chars>"
+
+    message_type = text[4:6].lower()
+    payload = text
+    if mask_pin and text.startswith("55aa") and len(text) >= 19:
+        # Client templates place the PIN at hex chars 13-17. Type 8f puts
+        # its 3-byte pid (6 chars) at 12-17 instead.
+        if message_type == "8f":
+            payload = f"{text[:12]}******{text[18:]}"
+        else:
+            payload = f"{text[:13]}******{text[18:]}"
+
+    return f"type=0x{message_type} len={len(text) // 2}B payload={payload}"
+
+
 def read_message(data, msg_type:str | None = None) -> dict:  # noqa: C901
     """Convert ascii hex string to dict.
 
@@ -219,6 +249,13 @@ def build_message(message: SERVER_MESSAGE | CLIENT_MESSAGE, params: dict = {}, h
     checksum = calculate_checksum(msg)
 
     msg = msg.replace("[checksum]", f"{checksum:02x}")
-    _LOGGER.debug(f"Message sent. Type: {message.name}. Content: {msg!s}={params}")  # noqa: G004
+    safe_params = {
+        key: "******" if key in ("pin", "pid") else value
+        for key, value in params.items()
+    }
+    _LOGGER.debug(
+        f"Message sent. Type: {message.name}. Content: {describe_message(msg)} "
+        f"params={safe_params}"  # noqa: G004
+    )
 
     return msg

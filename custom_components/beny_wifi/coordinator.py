@@ -10,7 +10,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.dt import utcnow
 
-from .communication import SERVER_MESSAGE, build_message, read_message
+from .communication import SERVER_MESSAGE, build_message, describe_message, read_message
 from .const import (
     CHARGER_COMMAND,
     CHARGER_STATE,
@@ -405,28 +405,95 @@ class BenyWifiUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     def _send_udp_request(self, request, retries=2, timeout=8):
         """Send UDP request synchronously in a separate thread, with retries."""
-        for attempt in range(retries):
+        target = (self.ip_address, self.port)
+        target_str = f"{self.ip_address}:{self.port}"
+        description = describe_message(request)
+        started = time.monotonic()
+
+        for attempt in range(1, retries + 1):
             sock = None
+            attempt_started = time.monotonic()
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 sock.settimeout(timeout)
-                sock.sendto(request, (self.ip_address, self.port))
+                sock.sendto(request, target)
+                local_port = sock.getsockname()[1]
 
                 response, addr = sock.recvfrom(1024)
+                elapsed = time.monotonic() - attempt_started
+                _LOGGER.debug(
+                    "UDP %s -> %s (local port %s): attempt %s/%s succeeded in %.2fs "
+                    "with %s bytes from %s",
+                    description,
+                    target_str,
+                    local_port,
+                    attempt,
+                    retries,
+                    elapsed,
+                    len(response),
+                    addr,
+                )
+                if attempt > 1:
+                    _LOGGER.info(
+                        "UDP request to %s recovered on attempt %s/%s after %.2fs; "
+                        "earlier attempt timed out. Request: %s",
+                        target_str,
+                        attempt,
+                        retries,
+                        elapsed,
+                        description,
+                    )
                 return response
             except socket.timeout:
-                _LOGGER.warning(
-                    f"UDP request timed out (attempt {attempt + 1}/{retries}). Retrying..."
-                )
-                if attempt == retries - 1:
-                    _LOGGER.error(f"UDP request failed after {retries} attempts due to timeout.")
-                    raise UpdateFailed(f"Error sending UDP request: timed out after {retries} attempts")
+                elapsed = time.monotonic() - attempt_started
+                if attempt < retries:
+                    _LOGGER.warning(
+                        "UDP timeout talking to %s: attempt %s/%s waited %.2fs "
+                        "(limit %.1fs); retrying now. Request: %s",
+                        target_str,
+                        attempt,
+                        retries,
+                        elapsed,
+                        timeout,
+                        description,
+                    )
+                else:
+                    total = time.monotonic() - started
+                    _LOGGER.error(
+                        "UDP timeout talking to %s: all %s attempts failed after %.1fs "
+                        "(limit %.1fs each). Request: %s. Check charger power/Wi-Fi, "
+                        "IP/port %s, and that no other client is polling the charger.",
+                        target_str,
+                        retries,
+                        total,
+                        timeout,
+                        description,
+                        target_str,
+                    )
+                    raise UpdateFailed(
+                        f"Error sending UDP request to {target_str}: timed out after "
+                        f"{retries} attempts ({total:.1f}s)"
+                    )
             except Exception as err:
-                _LOGGER.error(f"UDP request failed: {err}")
-                raise UpdateFailed(f"Error sending UDP request: {err}")
+                elapsed = time.monotonic() - attempt_started
+                _LOGGER.error(
+                    "UDP error talking to %s on attempt %s/%s after %.2fs: "
+                    "%s: %s. Request: %s",
+                    target_str,
+                    attempt,
+                    retries,
+                    elapsed,
+                    type(err).__name__,
+                    err,
+                    description,
+                )
+                raise UpdateFailed(
+                    f"Error sending UDP request to {target_str}: {err}"
+                ) from err
             finally:
                 if sock:
                     sock.close()
+
         raise UpdateFailed("Unknown error after retries in _send_udp_request")
 
     async def async_toggle_charging(self, device_name: str, command: str):
@@ -920,17 +987,53 @@ class BenyWifiLiveCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         No retries — if the charger doesn't respond within 3 seconds the next poll
         is only 2 seconds away anyway, so retrying would cause polls to stack.
         """
+        target = (self.ip_address, self.port)
+        target_str = f"{self.ip_address}:{self.port}"
+        description = describe_message(request)
+        started = time.monotonic()
         sock = None
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.settimeout(3)
-            sock.sendto(request, (self.ip_address, self.port))
-            response, _ = sock.recvfrom(1024)
+            sock.sendto(request, target)
+            local_port = sock.getsockname()[1]
+            response, addr = sock.recvfrom(1024)
+            _LOGGER.debug(
+                "Live UDP %s -> %s (local port %s) succeeded in %.2fs "
+                "with %s bytes from %s",
+                description,
+                target_str,
+                local_port,
+                time.monotonic() - started,
+                len(response),
+                addr,
+            )
             return response
-        except socket.timeout:
-            raise UpdateFailed("Live UDP request timed out")
+        except socket.timeout as err:
+            elapsed = time.monotonic() - started
+            _LOGGER.debug(
+                "Live UDP timeout talking to %s after %.2fs (limit 3.0s). "
+                "Request: %s",
+                target_str,
+                elapsed,
+                description,
+            )
+            raise UpdateFailed(
+                f"Live UDP request to {target_str} timed out after {elapsed:.1f}s"
+            ) from err
         except Exception as err:
-            raise UpdateFailed(f"Live UDP request failed: {err}")
+            elapsed = time.monotonic() - started
+            _LOGGER.warning(
+                "Live UDP error talking to %s after %.2fs: %s: %s. Request: %s",
+                target_str,
+                elapsed,
+                type(err).__name__,
+                err,
+                description,
+            )
+            raise UpdateFailed(
+                f"Live UDP request to {target_str} failed: {err}"
+            ) from err
         finally:
             if sock:
                 sock.close()
