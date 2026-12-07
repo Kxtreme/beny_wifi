@@ -51,7 +51,6 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for beny-wifi."""
 
     VERSION = 3
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
 
     def __init__(self):
         """Handle user initialized config flow."""
@@ -111,10 +110,12 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         user_input[SECTION_DLB][DLB] = False
 
                     pin_is_valid = await self.hass.async_add_executor_job(self._pin_is_valid, user_input[SECTION_CONNECTION][IP_ADDRESS], user_input[SECTION_CONNECTION][PORT], user_input[SECTION_DEVICE][CONF_PIN])
-                    if not pin_is_valid:
+                    if pin_is_valid is False:
                         self._errors["base"] = "wrong_pin"
-                    else:
+                    elif pin_is_valid:
                         return self.async_create_entry(title=user_input[SECTION_DEVICE][MODEL], data=user_input)
+                    # pin_is_valid is None: _pin_is_valid already set the
+                    # connection error (cannot_communicate/cannot_resolve_ip).
 
         return self.async_show_form(
             step_id="user",
@@ -221,20 +222,25 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     SERIAL: serial_input,
                 }
 
-                # Re-evaluate DLB: only allowed if model supports it AND user ticked the box
+                # Re-evaluate DLB: only allowed if model supports it AND user
+                # ticked the box. If the model was wiped by the old reconfigure
+                # bug, keep the user's choice; _ensure_device_metadata() will
+                # restore the model during setup.
                 model = get_config_parameter(existing_data, SECTION_DEVICE, MODEL, "")
-                if model not in DLB_CHARGERS:
+                if model and model not in DLB_CHARGERS:
                     user_input[SECTION_DLB][DLB] = False
                     
                 pin_is_valid = await self.hass.async_add_executor_job(self._pin_is_valid, user_input[SECTION_CONNECTION][IP_ADDRESS], user_input[SECTION_CONNECTION][PORT], user_input[SECTION_DEVICE][CONF_PIN])
-                if not pin_is_valid:
+                if pin_is_valid is False:
                     self._errors["base"] = "wrong_pin"
-                else:
+                elif pin_is_valid:
                     return self.async_update_reload_and_abort(
                         self._get_reconfigure_entry(),
                         data_updates=user_input,
                         unique_id=serial_input,
                     )
+                # pin_is_valid is None: _pin_is_valid already set the connection
+                # error (cannot_communicate/cannot_resolve_ip).
 
         return self.async_show_form(
             step_id="reconfigure",
@@ -243,7 +249,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     vol.Required(SECTION_CONNECTION): section(
                         vol.Schema({
                             vol.Required(PORT, default=self._get_previous_user_input(user_input, SECTION_CONNECTION, PORT, DEFAULT_PORT, existing_entry)): int,
-                            vol.Optional(IP_ADDRESS, default=self._get_previous_user_input(user_input, SECTION_CONNECTION, IP_ADDRESS, "", existing_entry)): str,
+                            vol.Required(IP_ADDRESS, default=self._get_previous_user_input(user_input, SECTION_CONNECTION, IP_ADDRESS, "", existing_entry)): str,
                             vol.Optional(SCAN_INTERVAL, default=self._get_previous_user_input(user_input, SECTION_CONNECTION, SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL, existing_entry)): int,
                         }), 
                         {"collapsed": False}
@@ -325,7 +331,14 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             return None
 
                         dev_data['serial_number'] = str(data.get('serial', '12345678'))  # Ensure string for HA compatibility
-                        dev_data['ip_address'] = data.get('ip', None)
+
+                        # The payload may omit the IP (or send 0.0.0.0); the UDP
+                        # source address is always the charger's real address.
+                        response_ip = data.get('ip')
+                        if not response_ip or response_ip == "0.0.0.0":
+                            response_ip = addr[0]
+                        dev_data['ip_address'] = str(response_ip)
+
                         if not port:
                             dev_data['port'] = data.get('port', None)
                         else:
@@ -340,10 +353,12 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception(f"Exception receiving device handshake data by broadcast 255.255.255.255:{dev_data['port']}. Cause: {ex}")  # noqa: G004, TRY401
                 return None
 
-            if dev_data['ip_address'] is None:
-                # If user supplied an IP manually, attempt a direct unicast handshake
-                # before giving up. OCPP variants and some firewalled devices do not
-                # respond to UDP broadcasts but may respond to a direct packet.
+            if not dev_data['ip_address']:
+                # If the user supplied an IP manually, attempt a direct unicast
+                # handshake before giving up. OCPP variants and some firewalled
+                # devices do not respond to UDP broadcasts but may respond to a
+                # direct packet. Whitespace/empty strings must be treated as
+                # missing, otherwise the model request is sent to ("" , port).
                 if ip:
                     _LOGGER.info(
                         f"Broadcast returned no IP; attempting direct unicast handshake to {ip}:{port}"  # noqa: G004
@@ -428,6 +443,15 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         chargers that are slow to respond after the initial handshake broadcast.
         The socket sendto is inside the try block so any send-side errors are also caught.
         """
+        if not ip:
+            self._errors["base"] = "cannot_resolve_ip"
+            _LOGGER.error(
+                "Cannot request charger model: IP address is empty (port=%s). "
+                "Set the charger IP manually.",
+                port,
+            )
+            return None
+
         request = b""  # Initialize so it's always available in exception logging
         for attempt in range(1, retries + 1):
             response = b""
@@ -466,32 +490,40 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return None
         
     def _pin_is_valid(self, ip, port, pin):
-        request = b"" # Initialize
-        response = b"" # Initialize
-        data = None    # Initialize
+        """Return True/False for PIN validity, or None when unreachable."""
+        if not ip:
+            self._errors["base"] = "cannot_resolve_ip"
+            _LOGGER.error(
+                "Cannot validate PIN: IP address is empty (port=%s). "
+                "Set the charger IP manually.",
+                port,
+            )
+            return None
+
+        request = b""  # Initialize so it's always available in exception logging
+        response = b""
+        data = None
+        sock = None
         try:
             request = build_message(
                 CLIENT_MESSAGE.REQUEST_DATA,
                 {"pin": pin, "request_type": get_hex(REQUEST_TYPE.VALUES.value)}
             ).encode('ascii')
-        except Exception as ex:
-            self._errors["base"] = "cannot_connect"
-            _LOGGER.exception(f"Exception sending model request to {ip}:{port}. Cause: {ex}. Request: {request}")  # noqa: G004, TRY401
 
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(2)
-        sock.sendto(request, (ip, port))
-
-        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(2)
+            sock.sendto(request, (ip, port))
             response, _ = sock.recvfrom(1024)
             response = response.decode("ascii")
-            if "55aa100008" in response:
-                return False
-            else:
-                return True
+            return "55aa100008" not in response
         except Exception as ex:
             self._errors["base"] = "cannot_communicate"
-            _LOGGER.exception(f"Exception receiving model data from {ip}:{port}. Cause: {ex}. Request hex: {request}. Response hex: {response}. Translated response: {data}")  # noqa: G004, TRY401
+            _LOGGER.exception(
+                f"Exception receiving data from {ip}:{port}. Cause: {ex}. "
+                f"Request hex: {request}. Response hex: {response}. "
+                f"Translated response: {data}"  # noqa: G004, TRY401
+            )
             return None
         finally:
-            sock.close()
+            if sock:
+                sock.close()
