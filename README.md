@@ -57,6 +57,7 @@ Supports both **1-phase** and **3-phase** "smart" chargers (with or without DLB)
 | 1.26 | ✅ |
 | 1.27 | ✅ |
 | 1.28 | ✅ |
+| 1.31 | ✅ |
 
 **Confirmed Models:**
 | **Brand** | **Model** | **Status** |
@@ -93,6 +94,7 @@ The integration is configured entirely through the Home Assistant UI.
 3. Follow the guided setup:
    * **Connection:** Enter the IP Address (if not auto-discovered), Port, and your preferred Update Interval (Default: 10s).
    * **Device:** Provide the **Serial Number** (9 digits) and **PIN** (6 digits).
+   * **Note:** UDP broadcast discovery is often blocked when Home Assistant runs in Docker or a bridged network. In that case, enter the charger IP manually — polling and commands use unicast and still work.
    * **Safe Limits:** Define the min/max current bounds for your UI sliders (Default: 6A–32A).
    * **DLB:** Specify if you have the physical Dynamic Load Balancing module installed. If enabled, you can also configure the **Anti Overload** toggle and its **threshold value** (1–99, Default: 63) here.
 
@@ -256,3 +258,24 @@ If you encounter issues, you can help by providing a network trace:
 4. **Note:** Characters 13-18 in the payload represent your PIN. **Obfuscate this** before sharing logs.
 
 Check the `tools/` folder for scripts to simulate charger responses or translate messages.
+
+### START/STOP command protocol (firmware 1.31+)
+
+The charger accepts START/STOP commands using message type `8f`:
+
+```text
+55aa8f000c00[pid]8f[cmd][checksum]
+```
+
+| Field | Description |
+| :--- | :--- |
+| `[pid]` | PIN encoded as a 3-byte big-endian hex value (for example, PIN `123456` = `0x01E240` → `01E240`) |
+| `[cmd]` | `00` = START, `01` = STOP |
+| `[checksum]` | Sum of all preceding bytes, modulo 256, as 2 hex characters |
+
+Example with PIN `123456`:
+
+| Command | Message |
+| :--- | :--- |
+| START | `55aa8f000c0001E2408f004c` |
+| STOP | `55aa8f000c0001E2408f014d` |

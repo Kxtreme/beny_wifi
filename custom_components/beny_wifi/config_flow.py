@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import socket
+import time
 
 import voluptuous as vol
 from homeassistant.data_entry_flow import section
@@ -381,7 +382,6 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             # Brief pause to allow the charger to finish processing the handshake
             # before we send the model request — some firmware versions need this.
-            import time
             time.sleep(0.5)
 
             data = self._send_model_request(dev_data['ip_address'], dev_data['port'], dev_data['pin'], "55aa10")
@@ -480,7 +480,6 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     f"Request hex: {request}. Response hex: {response}. Translated: {data}"
                 )
                 if attempt < retries:
-                    import time
                     time.sleep(0.5)
 
         self._errors["base"] = "cannot_communicate"
@@ -489,7 +488,7 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
         return None
         
-    def _pin_is_valid(self, ip, port, pin):
+    def _pin_is_valid(self, ip, port, pin, retries=2, timeout=8):
         """Return True/False for PIN validity, or None when unreachable."""
         if not ip:
             self._errors["base"] = "cannot_resolve_ip"
@@ -500,30 +499,62 @@ class BenyWifiConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             return None
 
-        request = b""  # Initialize so it's always available in exception logging
-        response = b""
-        data = None
-        sock = None
+        # Keep the hex strings as ``str``. They are encoded only for the socket,
+        # so exception logs never show Python's ``b'...'`` bytes representation.
+        request = ""
+        response = ""
         try:
             request = build_message(
                 CLIENT_MESSAGE.REQUEST_DATA,
                 {"pin": pin, "request_type": get_hex(REQUEST_TYPE.VALUES.value)}
-            ).encode('ascii')
-
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(2)
-            sock.sendto(request, (ip, port))
-            response, _ = sock.recvfrom(1024)
-            response = response.decode("ascii")
-            return "55aa100008" not in response
+            )
+            payload = request.encode('ascii')
         except Exception as ex:
-            self._errors["base"] = "cannot_communicate"
+            self._errors["base"] = "cannot_connect"
             _LOGGER.exception(
-                f"Exception receiving data from {ip}:{port}. Cause: {ex}. "
-                f"Request hex: {request}. Response hex: {response}. "
-                f"Translated response: {data}"  # noqa: G004, TRY401
+                f"Exception building PIN validation request for {ip}:{port}. "
+                f"Cause: {ex}. Request: {request}"  # noqa: G004, TRY401
             )
             return None
-        finally:
-            if sock:
-                sock.close()
+
+        for attempt in range(1, retries + 1):
+            sock = None
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.settimeout(timeout)
+                sock.sendto(payload, (ip, port))
+                response = sock.recvfrom(1024)[0].decode("ascii")
+                return "55aa100008" not in response
+            except socket.timeout:
+                # The charger occasionally takes several seconds to answer
+                # (especially while it is already busy with a coordinator poll),
+                # so a single short timeout must not reject a valid PIN.
+                _LOGGER.warning(
+                    "PIN validation timed out for %s:%s (attempt %s/%s).",
+                    ip,
+                    port,
+                    attempt,
+                    retries,
+                )
+                if attempt < retries:
+                    time.sleep(0.5)
+            except Exception as ex:
+                self._errors["base"] = "cannot_communicate"
+                _LOGGER.exception(
+                    f"Exception receiving data from {ip}:{port}. Cause: {ex}. "
+                    f"Request hex: {request}. Response hex: {response}"  # noqa: G004, TRY401
+                )
+                return None
+            finally:
+                if sock:
+                    sock.close()
+
+        self._errors["base"] = "cannot_communicate"
+        _LOGGER.error(
+            "PIN validation failed after %s attempts for %s:%s (request=%s).",
+            retries,
+            ip,
+            port,
+            request,
+        )
+        return None
